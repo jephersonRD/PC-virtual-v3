@@ -1,0 +1,257 @@
+name: RDP-XFCE
+on:
+  workflow_dispatch:
+
+jobs:
+  rdp:
+    # runs-on:
+    #   group: larger-runners
+    #   labels: ubuntu-latest-8-cores
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Liberar el máximo de disco
+        run: |
+          set -x
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo rm -rf /mnt/* 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /opt/microsoft /usr/lib/R /usr/local/graalvm /usr/local/.ghcup \
+            /opt/az /usr/local/share/chromium /opt/Google \
+            /usr/lib/google-cloud-sdk /opt/runner-cache 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get purge -y 'php*' 'mysql*' 'postgresql*' 'mongodb*' \
+            'firefox*' 'google-chrome*' 'microsoft-edge*' 'dotnet*' \
+            'llvm*' 'clang*' 'gcc-1*' 'mono*' 2>/dev/null || true
+          sudo apt-get autoremove -y --purge 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/lib/docker/* 2>/dev/null || true
+          sudo journalctl --vacuum-size=5M || true
+
+          sudo mkdir -p /mnt/scratch /mnt/tmp
+          sudo chmod 1777 /mnt/tmp
+          sudo chmod 777 /mnt/scratch
+          echo "TMPDIR=/mnt/tmp" | sudo tee -a /etc/environment
+          df -h /
+
+      - name: Swap 48 GB y límites del kernel
+        run: |
+          sudo fallocate -l 48G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          sudo sysctl -w vm.swappiness=30 vm.vfs_cache_ressure=50 2>/dev/null || sudo sysctl -w vm.swappiness=30
+          sudo sysctl -w vm.dirty_ratio=15 vm.dirty_background_ratio=5
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          echo "kernel.apparmor_restrict_unprivileged_userns=0" | sudo tee -a /etc/sysctl.conf
+          free -h
+
+      - name: Servicios de fondo y render por software
+        run: |
+          sudo systemctl disable --now snapd.service snapd.socket 2>/dev/null || true
+          sudo systemctl disable --now unattended-upgrades apparmor ModemManager 2>/dev/null || true
+          sudo systemctl mask sleep.target suspend.target hibernate.target
+
+          CORES=$(nproc); THREADS=$(( CORES / 2 )); [ $THREADS -lt 2 ] && THREADS=2
+          sudo tee -a /etc/environment >/dev/null <<EOF
+          LIBGL_ALWAYS_SOFTWARE=1
+          GALLIUM_DRIVER=llvmpipe
+          LP_NUM_THREADS=$THREADS
+          MESA_GL_VERSION_OVERRIDE=4.5COMPAT
+          MESA_GLSL_VERSION_OVERRIDE=450
+          EOF
+
+      - name: Instalar XFCE4 + xrdp
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xfce4 xfce4-terminal thunar xfce4-taskmanager xfce4-screenshooter \
+            xfce4-clipman xfce4-notifyd xarchiver mousepad \
+            xrdp xorgxrdp dbus-x11 dbus-user-session x11-xserver-utils \
+            mesa-utils libgl1-mesa-dri libglu1-mesa \
+            fonts-dejavu fonts-liberation papirus-icon-theme \
+            wget curl unzip htop neofetch ca-certificates gnupg apt-transport-https
+
+      - name: Firefox
+        run: |
+          cd /tmp
+          wget -q -O ff.tar.xz "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=es-ES"
+          sudo tar -xf ff.tar.xz -C /opt
+          sudo ln -sf /opt/firefox/firefox /usr/local/bin/firefox
+          sudo tee /usr/share/applications/firefox.desktop >/dev/null <<'EOF'
+          [Desktop Entry]
+          Name=Firefox
+          Exec=firefox %u
+          Icon=/opt/firefox/browser/chrome/icons/default/default128.png
+          Type=Application
+          Categories=Network;WebBrowser;
+          EOF
+          sudo update-desktop-database 2>/dev/null || true
+
+      - name: Node 22
+        run: |
+          curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+          sudo apt-get install -y nodejs
+          node --version && npm --version
+
+      - name: VSCodium
+        run: |
+          wget -qO - https://gitlab.com/paulcarroty/vscodium-deb-rpm-repo/raw/master/pub.gpg \
+            | gpg --dearmor | sudo dd of=/usr/share/keyrings/vscodium-archive-keyring.gpg
+          echo 'deb [ signed-by=/usr/share/keyrings/vscodium-archive-keyring.gpg ] https://download.vscodium.com/debs vscodium main' \
+            | sudo tee /etc/apt/sources.list.d/vscodium.list
+          sudo apt-get update -qq
+          sudo apt-get install -y codium
+
+      - name: opencode y freebuff
+        run: |
+          npm install -g opencode-ai@latest freebuff
+          NPMBIN=$(npm config get prefix)/bin
+          for b in opencode freebuff; do
+            [ -f "$NPMBIN/$b" ] && sudo ln -sf "$NPMBIN/$b" "/usr/local/bin/$b"
+          done
+          opencode --version; freebuff --version || true
+
+      - name: Ollama (modelos en /mnt)
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo mkdir -p /mnt/scratch/ollama
+          sudo mkdir -p /etc/systemd/system/ollama.service.d
+          sudo tee /etc/systemd/system/ollama.service.d/override.conf >/dev/null <<'EOF'
+          [Service]
+          Environment="OLLAMA_MODELS=/mnt/scratch/ollama"
+          Environment="OLLAMA_KEEP_ALIVE=30m"
+          Environment="OLLAMA_NUM_PARALLEL=1"
+          EOF
+          sudo chown -R ollama:ollama /mnt/scratch/ollama
+          sudo systemctl daemon-reload
+          sudo systemctl restart ollama
+          sleep 5
+          ollama pull qwen2.5:0.5b
+          ollama pull llama3.2:1b
+          ollama list
+
+      - name: Hermes Agent + Desktop
+        run: |
+          export HERMES_HOME=/mnt/scratch/hermes
+          mkdir -p "$HERMES_HOME"
+          echo "HERMES_HOME=$HERMES_HOME" | sudo tee -a /etc/environment
+          curl -fsSL https://hermesagent.com/install.sh | bash
+          export PATH="$HOME/.local/bin:$HOME/.hermes/bin:$PATH"
+          hermes --version || true
+          hermes desktop --build-only --force-build || echo "build falló: usa 'hermes webapp'"
+          sudo find "$HERMES_HOME" "$HOME" -name chrome-sandbox 2>/dev/null \
+            -exec chown root:root {} \; -exec chmod 4755 {} \; || true
+
+      - name: Configurar sesión XFCE para xrdp
+        run: |
+          sudo sed -i 's/^new_cursors=true/new_cursors=false/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^security_layer=.*/security_layer=rdp/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^crypt_level=.*/crypt_level=low/' /etc/xrdp/xrdp.ini
+          sudo sed -i 's/^max_bpp=.*/max_bpp=24/' /etc/xrdp/xrdp.ini
+
+          sudo tee /etc/xrdp/startwm.sh >/dev/null <<'EOF'
+          #!/bin/sh
+          if test -r /etc/profile; then . /etc/profile; fi
+          if test -r ~/.profile; then . ~/.profile; fi
+          export XDG_SESSION_TYPE=x11
+          export XDG_CURRENT_DESKTOP=XFCE
+          export LIBGL_ALWAYS_SOFTWARE=1
+          unset DBUS_SESSION_BUS_ADDRESS
+          exec dbus-launch --sh-syntax --exit-with-session startxfce4
+          EOF
+          sudo chmod 755 /etc/xrdp/startwm.sh
+
+          sudo adduser xrdp ssl-cert
+          sudo systemctl enable xrdp
+          sudo systemctl restart xrdp
+          sudo ufw allow 3389/tcp 2>/dev/null || true
+
+      - name: Usuario y entorno de escritorio
+        run: |
+          PASS=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 18)
+          sudo useradd -m -s /bin/bash -G sudo,adm,cdrom,plugdev,audio,video -c "RDP" rdp
+          echo "rdp:$PASS" | sudo chpasswd
+          echo "rdp ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/rdp
+          sudo chmod 440 /etc/sudoers.d/rdp
+          echo "RDP_PASS=$PASS" >> "$GITHUB_ENV"
+
+          # Sin compositor, sin salvapantallas, sin bloqueo
+          sudo -u rdp mkdir -p /home/rdp/.config/xfce4/xfconf/xfce-perchannel-xml
+          sudo tee /home/rdp/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml >/dev/null <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="use_compositing" type="bool" value="false"/>
+              <property name="box_move" type="bool" value="false"/>
+              <property name="box_resize" type="bool" value="false"/>
+            </property>
+          </channel>
+          EOF
+          sudo tee /home/rdp/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml >/dev/null <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-session" version="1.0">
+            <property name="general" type="empty">
+              <property name="SaveOnExit" type="bool" value="false"/>
+            </property>
+            <property name="screensaver" type="empty">
+              <property name="mode" type="uint" value="0"/>
+            </property>
+          </channel>
+          EOF
+          sudo chown -R rdp:rdp /home/rdp/.config
+
+          # Lanzadores en el escritorio
+          sudo -u rdp mkdir -p /home/rdp/Escritorio
+          mk() {
+            sudo -u rdp tee "/home/rdp/Escritorio/$1.desktop" >/dev/null <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=$1
+          Exec=$2
+          Icon=$3
+          Terminal=$4
+          Categories=Development;
+          EOF
+            sudo chmod +x "/home/rdp/Escritorio/$1.desktop"
+          }
+          mk "VSCodium" "codium" "codium" false
+          mk "Terminal" "xfce4-terminal" "utilities-terminal" false
+          mk "opencode" "xfce4-terminal -e opencode" "utilities-terminal" false
+          mk "freebuff" "xfce4-terminal -e freebuff" "utilities-terminal" false
+          mk "Hermes" "hermes desktop" "applications-internet" false
+          mk "Firefox" "firefox" "firefox" false
+          sudo -u rdp tee /home/rdp/Escritorio/README.txt >/dev/null <<'EOF'
+          Scratch:      /mnt/scratch
+          Modelos Ollama: /mnt/scratch/ollama  (ollama run qwen2.5:0.5b)
+          Si Hermes Desktop no abre: hermes webapp --host 0.0.0.0
+          EOF
+
+      - name: Tailscale
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh
+          sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} \
+            --hostname=gh-xfce-$GITHUB_RUN_ID --ssh
+          IP=""
+          for i in $(seq 1 20); do sleep 4; IP=$(tailscale ip -4 2>/dev/null | head -1); [ -n "$IP" ] && break; done
+          [ -z "$IP" ] && { echo "Sin IP"; exit 1; }
+          echo "TS_IP=$IP" >> "$GITHUB_ENV"
+
+      - name: Verificar
+        run: |
+          ss -tlnp | grep 3389 || { echo "xrdp no escucha"; exit 1; }
+          echo "vCPU: $(nproc) | RAM: $(free -g | awk '/Mem:/{print $2}') GB | Swap: $(free -g | awk '/Swap:/{print $2}') GB"
+          df -h / /mnt
+          for b in codium opencode freebuff ollama hermes; do printf "%-10s %s\n" "$b" "$(command -v $b || echo FALTA)"; done
+
+      - name: Keep Alive
+        run: |
+          echo "=========== ACCESO ==========="
+          echo "IP: $TS_IP | User: rdp | Pass: $RDP_PASS"
+          echo "Scratch: /mnt/scratch | Modelos: /mnt/scratch/ollama"
+          echo "=============================="
+          while true; do sleep 60; done
