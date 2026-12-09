@@ -74,7 +74,7 @@ jobs:
             xrdp xorgxrdp dbus-x11 dbus-user-session x11-xserver-utils \
             mesa-utils libgl1-mesa-dri libglu1-mesa \
             fonts-dejavu fonts-liberation papirus-icon-theme \
-            wget curl unzip htop neofetch ca-certificates gnupg apt-transport-https
+            wget curl unzip htop ca-certificates gnupg apt-transport-https
 
       - name: Firefox
         run: |
