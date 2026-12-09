@@ -220,7 +220,7 @@ jobs:
           export XDG_CURRENT_DESKTOP=XFCE
           export LIBGL_ALWAYS_SOFTWARE=1
           unset DBUS_SESSION_BUS_ADDRESS
-          exec dbus-launch --sh-syntax --exit-with-session startxfce4
+          exec dbus-run-session -- startxfce4
           EOF
           sudo chmod 755 /etc/xrdp/startwm.sh
 
@@ -240,7 +240,6 @@ jobs:
 
           sudo adduser xrdp ssl-cert
           sudo systemctl enable xrdp
-          sudo systemctl restart xrdp
           sudo ufw allow 3389/tcp 2>/dev/null || true
 
       - name: Usuario y entorno de escritorio
@@ -248,6 +247,8 @@ jobs:
           PASS=$(openssl rand -hex 9)
           id rdp >/dev/null 2>&1 || sudo useradd -m -s /bin/bash -G sudo,adm,cdrom,plugdev,audio,video -c "RDP" rdp
           echo "rdp:$PASS" | sudo chpasswd
+          sudo passwd -u rdp 2>/dev/null || true
+          sudo chown -R rdp:rdp /home/rdp
           echo "rdp ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/rdp
           sudo chmod 440 /etc/sudoers.d/rdp
           echo "RDP_PASS=$PASS" >> "$GITHUB_ENV"
@@ -277,6 +278,11 @@ jobs:
           </channel>
           EOF
           sudo chown -R rdp:rdp /home/rdp/.config
+
+          # Iniciar/reiniciar XRDP cuando la cuenta rdp ya existe y tiene contraseña
+          sudo systemctl restart xrdp-sesman
+          sudo systemctl restart xrdp
+          sleep 3
 
           # Lanzadores en el escritorio (XFCE usa ~/Desktop, no ~/Escritorio)
           D=/home/rdp/Desktop
