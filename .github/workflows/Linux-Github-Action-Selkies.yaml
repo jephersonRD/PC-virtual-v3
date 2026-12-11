@@ -1,0 +1,464 @@
+name: Selkies-XFCE
+on:
+  workflow_dispatch:
+
+jobs:
+  desktop:
+    # Version fija: evita que un cambio de "ubuntu-latest" rompa paquetes
+    runs-on: ubuntu-24.04
+    # 360 min = 6 h, el máximo de GitHub Actions. El túnel vive mientras viva el job.
+    timeout-minutes: 360
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      NEEDRESTART_MODE: a
+      # Login de Selkies (el que pide el navegador)
+      APP_USER: Jeph
+      APP_PASS: Medina
+      # Usuario Linux real (useradd no admite mayúsculas) y su contraseña de sudo
+      LINUX_USER: jeph
+      SUDO_PASS: Medina
+      SELKIES_PORT: "8080"
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Marcar hora de inicio
+        run: echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Liberar el máximo de disco
+        run: |
+          set -x
+          sudo swapoff -a || true
+          sudo rm -f /mnt/swapfile
+          sudo rm -rf /mnt/* 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift \
+            /opt/microsoft /usr/lib/R /usr/local/graalvm /usr/local/.ghcup \
+            /opt/az /usr/local/share/chromium /opt/Google \
+            /usr/lib/google-cloud-sdk /opt/runner-cache 2>/dev/null || true
+          sudo docker image prune -af 2>/dev/null || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get purge -y 'php*' 'mysql*' 'postgresql*' 'mongodb*' \
+            'firefox*' 'google-chrome*' 'microsoft-edge*' 'dotnet*' \
+            'llvm*' 'clang*' 'mono*' 2>/dev/null || true
+          sudo apt-get autoremove -y --purge 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/lib/docker/* 2>/dev/null || true
+          sudo journalctl --vacuum-size=5M || true
+
+          sudo mkdir -p /mnt/scratch /mnt/tmp
+          sudo chmod 1777 /mnt/tmp
+          sudo chmod 777 /mnt/scratch
+          echo "TMPDIR=/mnt/tmp" | sudo tee -a /etc/environment
+          df -h /
+
+      - name: Swap (hasta 48 GB) y límites del kernel
+        run: |
+          # Swap adaptable: nunca más grande que el espacio libre de /mnt (deja 6 GB de reserva)
+          AVAIL_GB=$(df -BG --output=avail /mnt | tail -1 | tr -dc '0-9')
+          SWAP_GB=48
+          if [ $(( AVAIL_GB - 6 )) -lt "$SWAP_GB" ]; then SWAP_GB=$(( AVAIL_GB - 6 )); fi
+          echo "Libre en /mnt: ${AVAIL_GB}G -> swap: ${SWAP_GB}G"
+          if [ "$SWAP_GB" -ge 2 ]; then
+            sudo fallocate -l "${SWAP_GB}G" /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=$(( SWAP_GB * 1024 ))
+            sudo chmod 600 /mnt/swapfile
+            sudo mkswap /mnt/swapfile
+            sudo swapon /mnt/swapfile
+          else
+            echo "::warning::Poco espacio en /mnt, se omite el swap"
+          fi
+          sudo sysctl -w vm.swappiness=30 || true
+          sudo sysctl -w vm.vfs_cache_pressure=50 || true
+          sudo sysctl -w vm.dirty_ratio=15 vm.dirty_background_ratio=5 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          echo "kernel.apparmor_restrict_unprivileged_userns=0" | sudo tee -a /etc/sysctl.conf
+          free -h
+
+      - name: Servicios de fondo y render por software
+        run: |
+          sudo systemctl disable --now snapd.service snapd.socket 2>/dev/null || true
+          sudo systemctl disable --now unattended-upgrades apparmor ModemManager 2>/dev/null || true
+          sudo systemctl mask sleep.target suspend.target hibernate.target || true
+
+          CORES=$(nproc); THREADS=$(( CORES / 2 )); [ $THREADS -lt 2 ] && THREADS=2
+          sudo tee -a /etc/environment >/dev/null <<EOF
+          LIBGL_ALWAYS_SOFTWARE=1
+          GALLIUM_DRIVER=llvmpipe
+          LP_NUM_THREADS=$THREADS
+          MESA_GL_VERSION_OVERRIDE=4.5COMPAT
+          MESA_GLSL_VERSION_OVERRIDE=450
+          EOF
+          echo "LP_THREADS=$THREADS" >> "$GITHUB_ENV"
+
+      - name: Instalar XFCE4 + dependencias de Selkies (sin xrdp)
+        run: |
+          echo 'Acquire::Retries "5";' | sudo tee /etc/apt/apt.conf.d/80retries
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            xfce4 xfce4-terminal thunar xfce4-taskmanager xfce4-screenshooter \
+            xfce4-clipman xfce4-notifyd xarchiver mousepad \
+            xvfb dbus-x11 dbus-user-session x11-xserver-utils xclip xdotool \
+            pipewire pipewire-pulse wireplumber pulseaudio-utils \
+            mesa-utils libgl1-mesa-dri libglu1-mesa \
+            fonts-dejavu fonts-liberation fonts-noto-color-emoji \
+            papirus-icon-theme adwaita-icon-theme \
+            xdg-user-dirs gvfs policykit-1 \
+            wget curl unzip htop ca-certificates gnupg apt-transport-https \
+            git xz-utils zstd openssl jq python3-venv python3-pip
+
+      - name: Selkies (paquete .deb oficial, con plan B por pip)
+        run: |
+          set -e
+          # Última versión estable; si la API falla, se usa 2.2.1
+          TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+            https://api.github.com/repos/selkies-project/selkies/releases/latest \
+            | jq -r '.tag_name' 2>/dev/null || true)
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then TAG="2.2.1"; fi
+          VER="${TAG#v}"
+          . /etc/os-release
+          PKG="selkies-${VER}-ubuntu${VERSION_ID}-$(dpkg --print-architecture).deb"
+          echo "Selkies: tag=$TAG paquete=$PKG"
+
+          if curl -fsSL -o /tmp/selkies.deb \
+               "https://github.com/selkies-project/selkies/releases/download/${TAG}/${PKG}" \
+             && sudo apt-get install -y /tmp/selkies.deb; then
+            echo "Selkies instalado desde el .deb"
+          else
+            echo "::warning::.deb no disponible; instalando con pip (plan B)"
+            sudo python3 -m venv /opt/selkies-venv
+            sudo /opt/selkies-venv/bin/pip install --upgrade pip selkies
+            sudo ln -sf /opt/selkies-venv/bin/selkies /usr/local/bin/selkies
+          fi
+          command -v selkies
+          selkies --help 2>&1 | head -n 5 || true
+
+      - name: Firefox
+        continue-on-error: true
+        run: |
+          cd /tmp
+          wget -q --tries=3 -O ff.tar.xz "https://download.mozilla.org/?product=firefox-latest-ssl&os=linux64&lang=es-ES"
+          sudo tar -xf ff.tar.xz -C /opt
+          sudo ln -sf /opt/firefox/firefox /usr/local/bin/firefox
+          sudo tee /usr/share/applications/firefox.desktop >/dev/null <<'EOF'
+          [Desktop Entry]
+          Name=Firefox
+          Exec=firefox %u
+          Icon=/opt/firefox/browser/chrome/icons/default/default128.png
+          Type=Application
+          Categories=Network;WebBrowser;
+          EOF
+          sudo update-desktop-database 2>/dev/null || true
+
+      - name: Node 22
+        run: |
+          curl -fsSL https://deb.nodesource.com/setup_22.x | sudo -E bash -
+          sudo apt-get install -y nodejs
+          hash -r
+          echo "node: $(command -v node) $(node --version)"
+          echo "npm : $(command -v npm) $(npm --version)"
+          echo "prefijo global npm: $(npm prefix -g)"
+
+      - name: VSCodium
+        continue-on-error: true
+        run: |
+          wget -qO - https://gitlab.com/paulcarroty/vscodium-deb-rpm-repo/raw/master/pub.gpg \
+            | gpg --dearmor | sudo dd of=/usr/share/keyrings/vscodium-archive-keyring.gpg
+          echo 'deb [ signed-by=/usr/share/keyrings/vscodium-archive-keyring.gpg ] https://download.vscodium.com/debs vscodium main' \
+            | sudo tee /etc/apt/sources.list.d/vscodium.list
+          sudo apt-get update -qq
+          sudo apt-get install -y codium
+
+      - name: opencode y freebuff
+        continue-on-error: true
+        run: |
+          # Este paso NO debe abortar por un fallo parcial: se comprueba todo al final.
+          set +e
+
+          NPM_ROOT=$(npm root -g)
+          NPM_BIN="$(npm prefix -g)/bin"
+          if [ -w "$NPM_ROOT" ]; then SUDO=""; else SUDO="sudo -E env PATH=$PATH"; fi
+          export PATH="$NPM_BIN:$PATH"
+
+          # npm reciente bloquea los scripts postinstall; opencode-ai los necesita
+          $SUDO npm install -g --allow-scripts=opencode-ai opencode-ai@latest freebuff
+          hash -r
+
+          # Plan B 1: ejecutar el postinstall a mano
+          if ! command -v opencode >/dev/null 2>&1; then
+            echo "::warning::opencode no quedó enlazado; ejecutando postinstall manualmente"
+            if [ -f "$NPM_ROOT/opencode-ai/postinstall.mjs" ]; then
+              (cd "$NPM_ROOT/opencode-ai" && $SUDO node ./postinstall.mjs)
+            fi
+            [ -e "$NPM_ROOT/opencode-ai/bin/opencode" ] && \
+              sudo ln -sf "$NPM_ROOT/opencode-ai/bin/opencode" /usr/local/bin/opencode
+            hash -r
+          fi
+
+          # Plan B 2: instalador oficial
+          if ! command -v opencode >/dev/null 2>&1; then
+            echo "::warning::Usando el instalador oficial de opencode"
+            curl -fsSL https://opencode.ai/install | bash
+            if [ -x "$HOME/.opencode/bin/opencode" ]; then
+              sudo install -m 0755 "$HOME/.opencode/bin/opencode" /usr/local/bin/opencode
+            fi
+            hash -r
+          fi
+
+          # Enlaces en /usr/local/bin para que los vea el usuario del escritorio
+          for b in opencode freebuff; do
+            P=$(command -v "$b" 2>/dev/null)
+            if [ -n "$P" ] && [ "$P" != "/usr/local/bin/$b" ]; then
+              sudo ln -sf "$P" "/usr/local/bin/$b"
+            fi
+          done
+          echo "$NPM_BIN" >> "$GITHUB_PATH"
+
+          timeout 30 opencode --version </dev/null
+          timeout 30 freebuff --version </dev/null || true
+          command -v opencode >/dev/null 2>&1 || { echo "::error::opencode no se pudo instalar"; exit 1; }
+
+      - name: Ollama (modelos en /mnt)
+        continue-on-error: true
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          sudo mkdir -p /mnt/scratch/ollama
+          sudo mkdir -p /etc/systemd/system/ollama.service.d
+          sudo tee /etc/systemd/system/ollama.service.d/override.conf >/dev/null <<'EOF'
+          [Service]
+          Environment="OLLAMA_MODELS=/mnt/scratch/ollama"
+          Environment="OLLAMA_KEEP_ALIVE=30m"
+          Environment="OLLAMA_NUM_PARALLEL=1"
+          EOF
+          sudo chown -R ollama:ollama /mnt/scratch/ollama
+          sudo systemctl daemon-reload
+          sudo systemctl restart ollama
+          # Esperar a que el servidor responda (en vez de un sleep fijo)
+          for i in $(seq 1 30); do
+            curl -fs http://127.0.0.1:11434/api/version >/dev/null && break
+            sleep 2
+          done
+          for m in qwen2.5:0.5b llama3.2:1b; do
+            for try in 1 2 3; do ollama pull "$m" && break || sleep 5; done
+          done
+          ollama list
+
+      - name: Usuario y entorno de escritorio
+        run: |
+          # Usuario Linux con sudo protegido por contraseña
+          id "$LINUX_USER" >/dev/null 2>&1 || sudo useradd -m -s /bin/bash \
+            -G sudo,adm,cdrom,plugdev,audio,video -c "$APP_USER" "$LINUX_USER"
+          echo "$LINUX_USER:$SUDO_PASS" | sudo chpasswd
+          # sudo sin contraseña SOLO durante la instalación (se quita antes de abrir el túnel)
+          echo "$LINUX_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/setup-$LINUX_USER >/dev/null
+          sudo chmod 440 /etc/sudoers.d/setup-$LINUX_USER
+          sudo chmod 777 /mnt/scratch
+          H=/home/$LINUX_USER
+
+          # Evita el diálogo de autenticación "Create Managed Color Device"
+          sudo mkdir -p /etc/polkit-1/rules.d
+          sudo tee /etc/polkit-1/rules.d/45-allow-colord.rules >/dev/null <<'EOF'
+          polkit.addRule(function(action, subject) {
+            if (action.id.indexOf("org.freedesktop.color-manager.") == 0) {
+              return polkit.Result.YES;
+            }
+          });
+          EOF
+
+          # Sin compositor, sin salvapantallas, sin bloqueo
+          sudo -u "$LINUX_USER" mkdir -p $H/.config/xfce4/xfconf/xfce-perchannel-xml
+          sudo tee $H/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml >/dev/null <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="use_compositing" type="bool" value="false"/>
+              <property name="box_move" type="bool" value="false"/>
+              <property name="box_resize" type="bool" value="false"/>
+            </property>
+          </channel>
+          EOF
+          sudo tee $H/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-session.xml >/dev/null <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfce4-session" version="1.0">
+            <property name="general" type="empty">
+              <property name="SaveOnExit" type="bool" value="false"/>
+            </property>
+            <property name="screensaver" type="empty">
+              <property name="mode" type="uint" value="0"/>
+            </property>
+          </channel>
+          EOF
+          sudo chown -R "$LINUX_USER:$LINUX_USER" $H/.config
+
+          # Lanzadores en el escritorio (XFCE usa ~/Desktop)
+          D=$H/Desktop
+          sudo -u "$LINUX_USER" mkdir -p "$D"
+          mk() {
+            printf '[Desktop Entry]\nType=Application\nName=%s\nExec=%s\nIcon=%s\nTerminal=false\nCategories=Development;\n' \
+              "$1" "$2" "$3" | sudo -u "$LINUX_USER" tee "$D/$1.desktop" >/dev/null
+            sudo chmod +x "$D/$1.desktop"
+          }
+          mk "VSCodium" "codium --no-sandbox" "vscodium"
+          mk "Terminal" "xfce4-terminal" "utilities-terminal"
+          mk "opencode" "xfce4-terminal -e opencode" "utilities-terminal"
+          mk "freebuff" "xfce4-terminal -e freebuff" "utilities-terminal"
+          mk "Hermes" "hermes desktop" "applications-internet"
+          mk "Firefox" "firefox" "firefox"
+          sudo -u "$LINUX_USER" tee "$D/README.txt" >/dev/null <<'EOF'
+          Scratch:        /mnt/scratch
+          Modelos Ollama: /mnt/scratch/ollama  (ollama run qwen2.5:0.5b)
+          Si Hermes Desktop no abre: hermes webapp --host 0.0.0.0
+          EOF
+
+      - name: Hermes Agent + Desktop
+        continue-on-error: true
+        run: |
+          # Se instala COMO el usuario del escritorio para que sea suyo.
+          sudo -u "$LINUX_USER" -H bash -c 'curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash' \
+            || echo "::warning::El instalador de Hermes devolvió error"
+          HB=/home/$LINUX_USER/.local/bin/hermes
+          [ -x "$HB" ] || { echo "::error::hermes no se instaló"; exit 1; }
+          sudo ln -sf "$HB" /usr/local/bin/hermes
+          sudo -u "$LINUX_USER" -H "$HB" --version || true
+          timeout 900 sudo -u "$LINUX_USER" -H "$HB" desktop --build-only --force-build \
+            || echo "build de desktop falló: usa 'hermes webapp'"
+          sudo find /home/$LINUX_USER -name chrome-sandbox 2>/dev/null \
+            -exec chown root:root {} \; -exec chmod 4755 {} \; || true
+
+      - name: Iniciar escritorio Selkies
+        run: |
+          set -e
+          UID_J=$(id -u "$LINUX_USER")
+
+          # Sesión de usuario persistente (crea /run/user/UID, necesario para audio y dbus)
+          sudo loginctl enable-linger "$LINUX_USER"
+          for i in $(seq 1 30); do [ -d "/run/user/$UID_J" ] && break; sleep 1; done
+
+          sudo install -m 666 /dev/null /tmp/selkies.log
+
+          sudo systemd-run --unit=selkies --collect \
+            --uid="$LINUX_USER" --gid="$LINUX_USER" \
+            -p Restart=on-failure -p RestartSec=5 \
+            -p WorkingDirectory=/home/$LINUX_USER \
+            -p StandardOutput=append:/tmp/selkies.log \
+            -p StandardError=append:/tmp/selkies.log \
+            --setenv=HOME=/home/$LINUX_USER \
+            --setenv=USER="$LINUX_USER" \
+            --setenv=XDG_RUNTIME_DIR=/run/user/$UID_J \
+            --setenv=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$UID_J/bus \
+            --setenv=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/$LINUX_USER/.local/bin \
+            --setenv=LIBGL_ALWAYS_SOFTWARE=1 \
+            --setenv=GALLIUM_DRIVER=llvmpipe \
+            --setenv=LP_NUM_THREADS="$LP_THREADS" \
+            --setenv=XDG_SESSION_TYPE=x11 \
+            --setenv=XDG_CURRENT_DESKTOP=XFCE \
+            --setenv=SELKIES_BASIC_AUTH_PASSWORD="$APP_PASS" \
+            "$(command -v selkies)" session --session=xfce --public \
+              --port="$SELKIES_PORT" --enable-https=false \
+              --basic-auth-user="$APP_USER"
+
+          # Esperar a que Selkies responda (HTTP; si no, HTTPS autofirmado)
+          ORIGIN=""
+          for i in $(seq 1 90); do
+            C=$(curl -s -o /dev/null -w '%{http_code}' -u "$APP_USER:$APP_PASS" "http://127.0.0.1:$SELKIES_PORT/" || true)
+            if [ "$C" = "200" ]; then ORIGIN="http://127.0.0.1:$SELKIES_PORT"; break; fi
+            C=$(curl -sk -o /dev/null -w '%{http_code}' -u "$APP_USER:$APP_PASS" "https://127.0.0.1:$SELKIES_PORT/" || true)
+            if [ "$C" = "200" ]; then ORIGIN="https://127.0.0.1:$SELKIES_PORT"; break; fi
+            sleep 2
+          done
+          if [ -z "$ORIGIN" ]; then
+            echo "::error::Selkies no respondió. Log:"
+            sudo systemctl status selkies --no-pager || true
+            tail -n 80 /tmp/selkies.log || true
+            exit 1
+          fi
+          echo "Selkies responde en $ORIGIN"
+          echo "SELKIES_ORIGIN=$ORIGIN" >> "$GITHUB_ENV"
+
+      - name: Túnel Cloudflare (enlace público de 6 horas)
+        run: |
+          set -e
+          curl -fsSL -o /tmp/cloudflared.deb \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+          sudo dpkg -i /tmp/cloudflared.deb
+          sudo install -m 666 /dev/null /tmp/cloudflared.log
+
+          sudo systemd-run --unit=cftunnel --collect \
+            -p Restart=on-failure -p RestartSec=5 \
+            -p StandardOutput=append:/tmp/cloudflared.log \
+            -p StandardError=append:/tmp/cloudflared.log \
+            --setenv=HOME=/root \
+            /usr/bin/cloudflared tunnel --no-autoupdate --protocol http2 \
+              --no-tls-verify --url "$SELKIES_ORIGIN"
+
+          URL=""
+          for i in $(seq 1 45); do
+            URL=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cloudflared.log | tail -1 || true)
+            [ -n "$URL" ] && break
+            sleep 2
+          done
+          if [ -z "$URL" ]; then
+            echo "::error::Cloudflare no entregó enlace. Log:"
+            tail -n 60 /tmp/cloudflared.log || true
+            exit 1
+          fi
+
+          # Ya terminó la instalación: sudo vuelve a pedir contraseña
+          sudo rm -f /etc/sudoers.d/setup-$LINUX_USER
+
+          echo "TUNNEL_URL=$URL" >> "$GITHUB_ENV"
+          echo "::notice title=Enlace del escritorio::$URL  |  Usuario: $APP_USER  |  Contraseña: $APP_PASS"
+          {
+            echo "## Escritorio listo"
+            echo ""
+            echo "**Enlace:** $URL"
+            echo ""
+            echo "- Usuario: \`$APP_USER\`"
+            echo "- Contraseña: \`$APP_PASS\`"
+            echo "- sudo (usuario \`$LINUX_USER\`): \`$SUDO_PASS\`"
+            echo "- Dura hasta ~6 h desde el inicio del job"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verificar
+        run: |
+          echo "vCPU: $(nproc) | RAM: $(free -g | awk '/Mem:/{print $2}') GB | Swap: $(free -g | awk '/Swap:/{print $2}') GB"
+          df -h / /mnt
+          systemctl is-active selkies cftunnel
+          for b in selkies cloudflared codium opencode freebuff ollama hermes firefox; do
+            printf "%-12s %s\n" "$b" "$(command -v $b || echo FALTA)"
+          done
+
+      - name: Keep Alive (vigila Selkies y el túnel)
+        run: |
+          LIMIT=$(( 355 * 60 ))   # termina limpio 5 min antes del tope de 6 h
+          LAST_SHOWN=0
+          show() {
+            ELAPSED=$(( $(date +%s) - START_EPOCH ))
+            LEFT=$(( (LIMIT - ELAPSED) / 60 ))
+            echo "=========== ACCESO (quedan ~${LEFT} min) ==========="
+            echo "Enlace    : $TUNNEL_URL"
+            echo "Usuario   : $APP_USER"
+            echo "Contraseña: $APP_PASS"
+            echo "sudo      : usuario $LINUX_USER / contraseña $SUDO_PASS"
+            echo "Scratch   : /mnt/scratch | Modelos: /mnt/scratch/ollama"
+            echo "===================================================="
+          }
+          show
+          while true; do
+            NOW=$(date +%s)
+            ELAPSED=$(( NOW - START_EPOCH ))
+            [ "$ELAPSED" -ge "$LIMIT" ] && { echo "Tiempo máximo alcanzado, cerrando."; exit 0; }
+
+            # Si Selkies cae, systemd lo reinicia; si no, se fuerza
+            systemctl is-active --quiet selkies || sudo systemctl restart selkies || true
+
+            # Si el túnel se reinicia, Cloudflare da un enlace nuevo: se detecta y se muestra
+            NEW=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/cloudflared.log | tail -1 || true)
+            if [ -n "$NEW" ] && [ "$NEW" != "$TUNNEL_URL" ]; then
+              TUNNEL_URL="$NEW"
+              echo "::notice title=Nuevo enlace::$TUNNEL_URL"
+              show
+            fi
+
+            # Repetir el acceso en el log cada 15 min
+            if [ $(( NOW - LAST_SHOWN )) -ge 900 ]; then show; LAST_SHOWN=$NOW; fi
+            sleep 30
+          done
